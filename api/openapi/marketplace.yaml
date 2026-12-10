@@ -1,0 +1,618 @@
+openapi: 3.0.3
+info:
+  title: Marketplace B2B Dropshipping API
+  description: >
+    Мультивендорный маркетплейс с дропшиппинг-моделью, гео-фильтрацией по складам
+    поставщиков и B2B-документооборотом. Шаг 1 — happy path.
+  version: 1.0.0
+servers:
+  - url: /api/v1
+security:
+  - bearerAuth: []
+
+tags:
+  - name: identity
+  - name: geo
+  - name: catalog
+  - name: pricing-admin
+  - name: orders
+  - name: fulfillment
+  - name: documents
+
+paths:
+  /auth/login:
+    post:
+      tags: [identity]
+      operationId: login
+      security: []
+      summary: Вход пользователя компании (email+password) -> JWT
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoginRequest' }
+      responses:
+        '200':
+          description: Токен выдан
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LoginResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /companies/me:
+    get:
+      tags: [identity]
+      operationId: getCurrentCompany
+      summary: Профиль компании-покупателя (юрлицо/ИП)
+      responses:
+        '200':
+          description: Компания
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Company' }
+
+  /cities:
+    get:
+      tags: [geo]
+      operationId: listCoveredCities
+      summary: Города витрины (где есть хотя бы один активный склад поставщика)
+      responses:
+        '200':
+          description: Список городов
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/City' }
+
+  /catalog/products:
+    get:
+      tags: [catalog]
+      operationId: browseProducts
+      summary: Витрина — товары с ценой/остатком, доступные в указанном городе
+      parameters:
+        - name: city
+          in: query
+          required: true
+          description: id города доставки (гео-фильтр по покрытию складов)
+          schema: { type: string, format: uuid }
+        - name: q
+          in: query
+          schema: { type: string }
+        - name: category
+          in: query
+          schema: { type: string, format: uuid }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: Страница товаров с офферами
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OfferPage' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /catalog/products/{productId}:
+    get:
+      tags: [catalog]
+      operationId: getProductCard
+      summary: Карточка товара + предложения поставщиков в городе
+      parameters:
+        - name: productId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: city
+          in: query
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Карточка
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProductCard' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /suppliers:
+    post:
+      tags: [pricing-admin]
+      operationId: registerSupplier
+      summary: Зарегистрировать поставщика (admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateSupplierRequest' }
+      responses:
+        '201':
+          description: Создан
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Supplier' }
+
+  /suppliers/{supplierId}/warehouses:
+    post:
+      tags: [pricing-admin]
+      operationId: openWarehouse
+      summary: Открыть склад поставщика в городе (расширение покрытия)
+      parameters:
+        - name: supplierId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateWarehouseRequest' }
+      responses:
+        '201':
+          description: Склад открыт
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Warehouse' }
+
+  /suppliers/{supplierId}/price-lists:
+    post:
+      tags: [pricing-admin]
+      operationId: uploadPriceList
+      summary: Загрузить прайс-лист поставщика (file/feed/api) -> draft
+      consumes: [multipart/form-data]
+      parameters:
+        - name: supplierId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary }
+                source: { type: string, enum: [file, feed, api], default: file }
+      responses:
+        '202':
+          description: Принят на валидацию
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PriceList' }
+
+  /price-lists/{priceListId}/publish:
+    post:
+      tags: [pricing-admin]
+      operationId: publishPriceList
+      summary: Атомарная публикация прайс-листа; previous -> superseded; rebuild offer view
+      parameters:
+        - $ref: '#/components/parameters/PriceListId'
+      responses:
+        '200':
+          description: Опубликован
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PriceList' }
+
+  /orders/draft:
+    post:
+      tags: [orders]
+      operationId: createDraftOrder
+      summary: Создать черновик заказа (сплит по поставщикам, один supplier = один заказ)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateDraftOrderRequest' }
+      responses:
+        '201':
+          description: Черновики заказов
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Order' }
+        '403': { $ref: '#/components/responses/ForbiddenNotVerified' }
+
+  /orders/{orderId}/confirm:
+    post:
+      tags: [orders]
+      operationId: confirmOrder
+      summary: Подтвердить заказ (проверка актуальности offer, снапшот цены/остатка)
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+      responses:
+        '200':
+          description: Подтверждён
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
+
+  /orders:
+    get:
+      tags: [orders]
+      operationId: listMyOrders
+      summary: Заказы моей компании
+      parameters:
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/OrderStatus' }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: Страница заказов
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/OrderSummary' }
+
+  /orders/{orderId}:
+    get:
+      tags: [orders]
+      operationId: getOrderDetails
+      summary: Детали заказа
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+      responses:
+        '200':
+          description: Заказ
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /supplier/orders/{orderId}/accept:
+    post:
+      tags: [orders]
+      operationId: supplierAcceptOrder
+      summary: Поставщик принимает заказ (CONFIRMED -> IN_PRODUCTION)
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+      responses:
+        '200':
+          description: Принят
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
+
+  /shipments/{shipmentId}/handoff:
+    post:
+      tags: [fulfillment]
+      operationId: handoffToCarrier
+      summary: Передать отгрузку службе доставки (заявка в КИТ, трек-номер)
+      parameters:
+        - name: shipmentId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                carrier_id: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Передана
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Shipment' }
+
+  /shipments/{shipmentId}/deliver:
+    post:
+      tags: [fulfillment]
+      operationId: markShipmentDelivered
+      summary: Отгрузка доставлена (событие -> заказ shipped/delivered)
+      parameters:
+        - name: shipmentId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Доставлена
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Shipment' }
+
+  /shipments/{shipmentId}/track:
+    get:
+      tags: [fulfillment]
+      operationId: trackShipment
+      summary: Статус отгрузки / трекинг
+      parameters:
+        - name: shipmentId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Отгрузка
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Shipment' }
+
+  /orders/{orderId}/documents:
+    post:
+      tags: [documents]
+      operationId: issueDocument
+      summary: Выпустить документ по заказу (invoice | waybill | udp)
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind]
+              properties:
+                kind: { type: string, enum: [invoice, waybill, udp] }
+      responses:
+        '201':
+          description: Документ выпущен
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Document' }
+    get:
+      tags: [documents]
+      operationId: listOrderDocuments
+      summary: Документы заказа
+      parameters:
+        - $ref: '#/components/parameters/OrderId'
+      responses:
+        '200':
+          description: Список
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Document' }
+
+  /documents/{documentId}/download:
+    get:
+      tags: [documents]
+      operationId: downloadDocument
+      summary: Скачать документ (PDF или XML для ЭДО)
+      parameters:
+        - name: documentId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: type
+          in: query
+          required: true
+          schema: { type: string, enum: [pdf, xml] }
+      responses:
+        '200':
+          description: Содержимое
+          content:
+            application/pdf:
+              schema: { type: string, format: binary }
+            application/xml:
+              schema: { type: string }
+
+components:
+  securitySchemes:
+    bearerAuth: { type: http, scheme: bearer, bearerFormat: JWT }
+
+  parameters:
+    OrderId:
+      name: orderId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    PriceListId:
+      name: priceListId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    Page:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 1, default: 1 }
+    PageSize:
+      name: page_size
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+
+  responses:
+    Unauthorized:
+      description: Не аутентифицирован
+    ForbiddenNotVerified:
+      description: Требуется верифицированная компания (B2B-only)
+    NotFound:
+      description: Ресурс не найден
+
+  schemas:
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string, format: password }
+    LoginResponse:
+      type: object
+      properties:
+        access_token: { type: string }
+        expires_in: { type: integer }
+
+    Company:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        inn: { type: string }
+        kpp: { type: string, nullable: true }
+        legal_name: { type: string }
+        entity_type: { type: string, enum: [ooo, ip] }
+        status: { type: string, enum: [unverified, verified, blocked] }
+
+    City:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        region: { type: string }
+
+    Supplier:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        fulfillment_mode: { type: string, enum: [self_delivery, requires_carrier] }
+    CreateSupplierRequest:
+      type: object
+      required: [name, fulfillment_mode]
+      properties:
+        name: { type: string }
+        contract_number: { type: string }
+        fulfillment_mode: { type: string, enum: [self_delivery, requires_carrier] }
+        integration_kind: { type: string, enum: [xml, csv, http_api] }
+
+    Warehouse:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        supplier_id: { type: string, format: uuid }
+        city_id: { type: string, format: uuid }
+        address: { type: string }
+    CreateWarehouseRequest:
+      type: object
+      required: [city_id, address]
+      properties:
+        city_id: { type: string, format: uuid }
+        address: { type: string }
+
+    PriceList:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        supplier_id: { type: string, format: uuid }
+        status: { type: string, enum: [draft, validating, published, superseded, rejected] }
+        loaded_at: { type: string, format: date-time }
+        published_at: { type: string, format: date-time, nullable: true }
+        items_count: { type: integer }
+
+    Offer:
+      type: object
+      description: Предложение поставщика на товар в городе (read-модель pricing.offer)
+      properties:
+        supplier_id: { type: string, format: uuid }
+        supplier_name: { type: string }
+        product_id: { type: string, format: uuid }
+        price: { type: number, description: с наценкой платформы }
+        stock_qty: { type: integer }
+        warehouse_city_id: { type: string, format: uuid }
+        updated_at: { type: string, format: date-time }
+
+    ProductBrief:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        brand: { type: string, nullable: true }
+        unit: { type: string }
+        best_offer: { $ref: '#/components/schemas/Offer' }
+
+    OfferPage:
+      type: object
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/ProductBrief' }
+        total: { type: integer }
+        page: { type: integer }
+
+    ProductCard:
+      allOf:
+        - { $ref: '#/components/schemas/ProductBrief' }
+        - type: object
+          properties:
+            attrs: { type: object, additionalProperties: true }
+            offers:
+              type: array
+              items: { $ref: '#/components/schemas/Offer' }
+
+    OrderStatus:
+      type: string
+      enum: [draft, confirmed, in_production, shipped, delivered, closed]
+
+    OrderItem:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        product_id: { type: string, format: uuid }
+        product_name: { type: string }
+        qty: { type: integer, minimum: 1 }
+        price_snapshot: { type: number }
+        line_total: { type: number }
+
+    Order:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        status: { $ref: '#/components/schemas/OrderStatus' }
+        supplier_id: { type: string, format: uuid }
+        delivery_city_id: { type: string, format: uuid }
+        total_amount: { type: number }
+        created_at: { type: string, format: date-time }
+        confirmed_at: { type: string, format: date-time, nullable: true }
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/OrderItem' }
+
+    OrderSummary:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        status: { $ref: '#/components/schemas/OrderStatus' }
+        total_amount: { type: number }
+        created_at: { type: string, format: date-time }
+
+    CreateDraftOrderRequest:
+      type: object
+      required: [delivery_city_id, items]
+      properties:
+        delivery_city_id: { type: string, format: uuid }
+        items:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [product_id, qty]
+            properties:
+              product_id: { type: string, format: uuid }
+              qty: { type: integer, minimum: 1 }
+
+    Shipment:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        order_id: { type: string, format: uuid }
+        method: { type: string, enum: [supplier_direct, carrier] }
+        carrier_id: { type: string, format: uuid, nullable: true }
+        tracking_no: { type: string, nullable: true }
+        status: { type: string, enum: [created, handed_to_carrier, in_transit, delivered] }
+
+    Document:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        kind: { type: string, enum: [invoice, waybill, udp] }
+        number: { type: string }
+        issued_at: { type: string, format: date-time }
+        order_id: { type: string, format: uuid }
+        status: { type: string, enum: [draft, issued, sent, confirmed] }
